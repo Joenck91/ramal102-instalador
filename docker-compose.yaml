@@ -89,8 +89,18 @@ services:
 
   # A ponte com o WhatsApp. Nao e nossa: e a Evolution API, que fala o
   # protocolo do WhatsApp e nos entrega tudo por webhook.
+  #
+  # VERSAO FIXA, desde 26/11/2026. Era `latest`, e "a mais nova" muda
+  # sozinha: cada instalacao nova recebia a Evolution que estivesse mais
+  # nova naquele dia. A 2.4 vai exigir ativacao de licenca, e sem ela a
+  # Evolution nao sobe — no dia em que ela virasse `latest`, toda
+  # instalacao nova quebraria. Trocar de versao e decisao, testada
+  # primeiro numa maquina.
+  #
+  # A 2.3.8 corrige o numero que fica conectado, envia, mas para de
+  # receber (o Comercial surdo de 11/2026) e a queda a cada ~50 min.
   evolution:
-    image: evoapicloud/evolution-api:latest
+    image: evoapicloud/evolution-api:v2.3.8
     container_name: evolution_api_container
     restart: always
     ports:

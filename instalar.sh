@@ -123,7 +123,20 @@ else
 
   # Segredos aleatorios, um por instalacao. Os caracteres +/= saem porque
   # atrapalham dentro de uma URL de banco.
-  segredo() { LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c "$1"; }
+  #
+  # O `|| true` NAO e enfeite (12/12/2026). O `tr` le /dev/urandom sem
+  # fim; quando o `head` ja tem as letras que queria, ele fecha o cano e
+  # o `tr` morre por SIGPIPE (saida 141). Com `set -o pipefail`, essa
+  # saida vira a da linha inteira, e o `set -e` derrubava o instalador em
+  # silencio logo depois da pergunta da senha. Nenhum Linux terminava a
+  # instalacao. O segredo sai inteiro do mesmo jeito: quem morre e o `tr`,
+  # depois de o `head` ter recebido tudo.
+  segredo() { LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c "$1" || true; }
+
+  # O valor vai para o lado direito de um `sed s|...|...|`, onde `&`, `|`
+  # e `\` tem significado. Uma senha com `&` gravava o texto procurado no
+  # lugar do `&`, e uma com `|` quebrava o comando.
+  para_sed() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
 
   # QUEM E, antes da senha. A tela de entrada pede E-MAIL e senha, e o
   # e-mail vinha do modelo — quem instalava chegava no login sem ter o
@@ -152,8 +165,20 @@ else
   echo
   echo "   Escolha a senha para entrar no Ramal 102."
   echo "   (deixe em branco para eu sortear uma)"
-  printf "   Senha: "
-  read -r SENHA_APP
+  # Escondida ao digitar, e pedida duas vezes por isso: sem ver o que
+  # digitou, um erro de dedo so apareceria na hora de entrar.
+  while :; do
+    printf "   Senha (nao aparece ao digitar): "
+    read -rs SENHA_APP
+    echo
+    [ -z "$SENHA_APP" ] && break
+    printf "   Repita a senha: "
+    read -rs SENHA_DE_NOVO
+    echo
+    [ "$SENHA_APP" = "$SENHA_DE_NOVO" ] && break
+    aviso "As duas nao batem. Vamos de novo."
+  done
+  unset SENHA_DE_NOVO
   if [ -z "$SENHA_APP" ]; then
     SENHA_APP=$(segredo 12)
     aviso "Senha sorteada: $SENHA_APP"
@@ -167,10 +192,10 @@ else
 
   # `|` como separador no sed: as senhas podem conter barras.
   sed \
-    -e "s|^ADMIN_NAME=.*|ADMIN_NAME=${NOME}|" \
-    -e "s|^ADMIN_EMAIL=.*|ADMIN_EMAIL=${EMAIL}|" \
-    -e "s|^ACCOUNT_NAME=.*|ACCOUNT_NAME=${EMPRESA}|" \
-    -e "s|^APP_PASSWORD=.*|APP_PASSWORD=${SENHA_APP}|" \
+    -e "s|^ADMIN_NAME=.*|ADMIN_NAME=$(para_sed "$NOME")|" \
+    -e "s|^ADMIN_EMAIL=.*|ADMIN_EMAIL=$(para_sed "$EMAIL")|" \
+    -e "s|^ACCOUNT_NAME=.*|ACCOUNT_NAME=$(para_sed "$EMPRESA")|" \
+    -e "s|^APP_PASSWORD=.*|APP_PASSWORD=$(para_sed "$SENHA_APP")|" \
     -e "s|^INBOX_DB_PASSWORD=.*|INBOX_DB_PASSWORD=${SENHA_BANCO}|" \
     -e "s|^EVOLUTION_DB_PASSWORD=.*|EVOLUTION_DB_PASSWORD=${SENHA_BANCO_EVO}|" \
     -e "s|^JWT_SECRET=.*|JWT_SECRET=${JWT}|" \
@@ -183,27 +208,28 @@ else
 fi
 
 # ---------------------------------------------------------------
-# 3. Subir
+# 3. Ter o Ramal nesta maquina
 # ---------------------------------------------------------------
 
-titulo "Subindo o Ramal 102"
+titulo "Baixando o Ramal 102"
 
 # Dois caminhos. Baixar pronto (o Ramal ja foi montado uma vez no
 # GitHub) leva menos de um minuto; montar aqui leva de 5 a 15 e depende
 # de varios servidores de pacotes estarem no ar. Tenta o primeiro e cai
 # no segundo sozinho — nao da para saber de antemao qual vai dar certo,
 # e falhar na tentativa nao custa nada.
+#
+# So BAIXA ou MONTA aqui. Ligar fica para depois do banco (ver 4).
 
 echo "   Procurando o Ramal 102 pronto..."
 if docker compose pull ramal >/dev/null 2>&1; then
   ok "Baixado pronto."
-  echo "   Subindo."
-  docker compose up -d
 elif [ -f Dockerfile ]; then
   aviso "Nao havia versao pronta para baixar. Vou montar nesta maquina."
   aviso "Isto leva de 5 a 15 minutos."
   echo
-  docker compose up -d --build
+  docker compose build ramal
+  ok "Montado."
 else
   # A pasta de instalacao nao traz o codigo-fonte, so o necessario para
   # rodar. Sem o download nao ha plano B aqui.
@@ -211,18 +237,45 @@ else
   erro "Veja o que o Docker respondeu com:  docker compose pull ramal"
   exit 1
 fi
-ok "Containers no ar."
 
 # ---------------------------------------------------------------
-# 4. Banco
+# 4. Banco, ANTES de ligar o Ramal
 # ---------------------------------------------------------------
+#
+# A ordem aqui NAO e preciosismo, e e a mesma do instalar.ps1.
+#
+# Ao subir, a primeira coisa que o Ramal faz e procurar a conta
+# inicial. Num banco sem tabela nenhuma essa consulta estoura, o
+# processo morre, o Docker reinicia, e o ciclo se repete para sempre.
+# Este arquivo ligava tudo e so depois entrava no Ramal (`exec`) para
+# criar as tabelas: com ele reiniciando, o `exec` falhava e a instalacao
+# parava em "Preparando o banco". Foi o que aconteceu na primeira
+# instalacao num Linux de verdade, em 12/12/2026. O Windows tinha sido
+# corrigido antes; este ficou para tras.
+#
+# So o banco sobe, e `--wait` segura ate ele aceitar conexao. Depois um
+# Ramal avulso (`run --rm`, a mesma imagem) cria as tabelas e some.
+# `--no-deps` para ele nao arrastar a Evolution junto.
 #
 # Aplicado toda vez, nao so na primeira: o comando e idempotente, e assim
 # uma atualizacao que acrescente uma coluna entra sem ninguem lembrar.
 
 titulo "Preparando o banco"
-docker compose exec -T ramal npx prisma db push
+if ! docker compose up -d --wait inbox-postgres; then
+  erro "O banco nao subiu."
+  erro "Veja o que aconteceu com:  docker compose logs inbox-postgres"
+  exit 1
+fi
+if ! docker compose run --rm --no-deps -T ramal npx prisma db push; then
+  erro "Nao consegui preparar o banco."
+  erro "Veja o que aconteceu com:  docker compose logs inbox-postgres"
+  exit 1
+fi
 ok "Banco pronto."
+
+titulo "Ligando o Ramal 102"
+docker compose up -d
+ok "Containers no ar."
 
 # ---------------------------------------------------------------
 # 5. Esperar a aplicacao responder
